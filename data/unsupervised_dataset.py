@@ -1,0 +1,224 @@
+import os
+import json
+import math
+import torch
+from torch.utils.data import Dataset
+from PIL import Image
+from torchvision import transforms
+import torch.nn.functional as F
+import clip
+
+class MathematicalUnsupervisedDataset(Dataset):
+    """
+    GPU优化的数学增强无监督多视角数据集
+    专为RTX 4060等现代GPU设计
+    """
+
+    def __init__(self, root, split="train", num_views=4, device="cuda"):
+        self.root = root
+        self.split = split
+        self.num_views = num_views
+        self.device = device
+
+        # GPU优化的数据变换
+        self.transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.RandomHorizontalFlip(p=0.3),
+            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
+            transforms.ToTensor(),
+            transforms.Normalize((0.48145466, 0.4578275, 0.40821073),
+                               (0.26862954, 0.26130258, 0.27577711))
+        ])
+
+        # 基础变换（验证集使用）
+        self.base_transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize((0.48145466, 0.4578275, 0.40821073),
+                               (0.26862954, 0.26130258, 0.27577711))
+        ])
+
+        # CLIP模型 - GPU优化加载
+        self.clip_model, _ = clip.load("ViT-B/32", device=device)
+        self.clip_model.eval()
+        for p in self.clip_model.parameters():
+            p.requires_grad = False
+
+        self.samples = self._scan_dataset()
+        print(f"✅ GPU数据集: {len(self.samples)} 个{self.split}样本")
+
+    def _scan_dataset(self):
+        """快速扫描数据集"""
+        samples = []
+
+        if not os.path.exists(self.root):
+            raise FileNotFoundError(f"数据根目录不存在: {self.root}")
+
+        # 并行扫描类别
+        import multiprocessing as mp
+        from concurrent.futures import ThreadPoolExecutor
+
+        classes = [c for c in os.listdir(self.root)
+                  if os.path.isdir(os.path.join(self.root, c))]
+
+        # 使用多线程加速扫描
+        def scan_class(cls):
+            class_samples = []
+            split_path = os.path.join(self.root, cls, self.split)
+            if not os.path.exists(split_path):
+                return []
+
+            for sample in os.listdir(split_path):
+                sample_path = os.path.join(split_path, sample)
+                if os.path.isdir(sample_path):
+                    # 快速检查视角
+                    valid = all(os.path.exists(os.path.join(sample_path, f"view0{v}"))
+                              for v in range(self.num_views))
+                    if valid:
+                        class_samples.append(sample_path)
+            return class_samples
+
+        # 并行处理类别扫描
+        with ThreadPoolExecutor(max_workers=min(8, len(classes))) as executor:
+            results = list(executor.map(scan_class, classes))
+
+        for result in results:
+            samples.extend(result)
+
+        return samples
+
+    def _load_images(self, sample_path, use_augmentation=True):
+        """GPU优化的图像加载"""
+        images = []
+        transform = self.transform if use_augmentation and self.split == "train" else self.base_transform
+
+        for v in range(self.num_views):
+            view_dir = os.path.join(sample_path, f"view0{v}")
+            img_files = [f for f in os.listdir(view_dir) if f.endswith(('.png', '.jpg', '.jpeg'))]
+
+            if not img_files:
+                raise ValueError(f"在 {view_dir} 中未找到图像文件")
+
+            img_path = os.path.join(view_dir, img_files[0])
+
+            # 使用PIL的懒加载优化
+            with Image.open(img_path) as img:
+                img = img.convert('RGB')
+                images.append(transform(img))
+
+        return torch.stack(images)  # [V, 3, H, W]
+
+    def _generate_geometric_augmentation(self, images):
+        """GPU优化的几何增强"""
+        # images: [V, 3, 224, 224]
+        V, C, H, W = images.shape
+        augmented_images = []
+
+        for v in range(V):
+            img = images[v].unsqueeze(0)  # [1, 3, 224, 224]
+
+            # 随机变换参数
+            angle = torch.empty(1).uniform_(-15, 15).item()
+            translate_x = torch.empty(1).uniform_(-0.1, 0.1).item()
+            translate_y = torch.empty(1).uniform_(-0.1, 0.1).item()
+            scale = torch.empty(1).uniform_(0.9, 1.1).item()
+
+            # 应用仿射变换
+            theta = torch.tensor([[
+                [scale * math.cos(math.radians(angle)),
+                 -scale * math.sin(math.radians(angle)),
+                 translate_x],
+                [scale * math.sin(math.radians(angle)),
+                 scale * math.cos(math.radians(angle)),
+                 translate_y]
+            ]])
+
+            grid = F.affine_grid(theta, img.size(), align_corners=False)
+            augmented_img = F.grid_sample(img, grid, align_corners=False)
+            augmented_images.append(augmented_img.squeeze(0))
+
+        return torch.stack(augmented_images)
+
+    def _load_view_metadata(self, sample_path):
+        """快速加载视角元数据"""
+        meta_path = os.path.join(sample_path, "metadata.json")
+        if os.path.exists(meta_path):
+            with open(meta_path, 'r') as f:
+                meta = json.load(f)
+            view_ids = meta.get('view_ids', list(range(self.num_views)))
+        else:
+            view_ids = list(range(self.num_views))
+
+        return torch.tensor(view_ids, dtype=torch.long)
+
+    @torch.no_grad()
+    def _extract_clip_features(self, images):
+        """GPU优化的CLIP特征提取"""
+        # images: [V, 3, 224, 224]
+        images = images.to(self.device)
+
+        # 批量处理所有视角，减少GPU内存传输
+        features = self.clip_model.encode_image(images)  # [V, 512]
+        return features
+
+    def __getitem__(self, idx):
+        """GPU优化的数据加载"""
+        sample_path = self.samples[idx]
+
+        try:
+            # 1. 加载图像
+            images = self._load_images(sample_path, use_augmentation=(self.split=="train"))
+
+            # 2. 几何增强（仅训练时）
+            if self.split == "train":
+                images = self._generate_geometric_augmentation(images)
+
+            # 3. 提取CLIP特征
+            clip_features = self._extract_clip_features(images)
+
+            # 4. 视角元数据
+            view_ids = self._load_view_metadata(sample_path)
+
+            return {
+                'images': images.cpu(),           # 移回CPU，让DataLoader处理GPU传输
+                'clip_feat': clip_features.cpu(), # 移回CPU
+                'view_ids': view_ids,
+                'sample_path': sample_path
+            }
+
+        except Exception as e:
+            print(f"❌ 加载样本 {sample_path} 时出错: {e}")
+            return None
+
+    def __len__(self):
+        return len(self.samples)
+
+
+def collate_unsupervised_fn(batch):
+    """GPU优化的collate函数"""
+    batch = [b for b in batch if b is not None]
+    if len(batch) == 0:
+        return None
+
+    B = len(batch)
+    V = batch[0]['images'].size(0)
+    feat_dim = batch[0]['clip_feat'].size(1)
+
+    # 预分配张量
+    images_batch = torch.zeros(B, V, 3, 224, 224)
+    clip_feat_batch = torch.zeros(B, V, feat_dim)
+    view_ids_batch = torch.zeros(B, V, dtype=torch.long)
+    sample_paths = []
+
+    for i, sample in enumerate(batch):
+        images_batch[i] = sample['images']
+        clip_feat_batch[i] = sample['clip_feat']
+        view_ids_batch[i] = sample['view_ids']
+        sample_paths.append(sample['sample_path'])
+
+    return {
+        'images': images_batch,
+        'clip_feat': clip_feat_batch,
+        'view_ids': view_ids_batch,
+        'sample_paths': sample_paths
+    }

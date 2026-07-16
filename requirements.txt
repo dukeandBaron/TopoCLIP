@@ -1,0 +1,12 @@
+# Install a CUDA-compatible PyTorch build from https://pytorch.org when needed.
+torch>=2.1.0
+torchvision>=0.16.0
+git+https://github.com/openai/CLIP.git
+PyYAML>=6.0
+tqdm>=4.64.0
+Pillow>=9.0.0
+opencv-python>=4.6.0
+numpy>=1.21.0
+matplotlib>=3.5.0
+scikit-learn>=1.0.0
+scikit-image>=0.19.0

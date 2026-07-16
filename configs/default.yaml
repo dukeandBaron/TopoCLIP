@@ -1,0 +1,30 @@
+data_root: "CHANGE_ME_TO_YOUR_DATASET_ROOT"
+batch_size: 8
+num_workers: 4
+
+model:
+  num_views: 4
+  clip_model: "ViT-B/32"
+  clip_feat_dim: 512
+  embed_dim: 256
+  fusion_dim: 512
+  decoder_hidden_dim: 512
+  view_embed_dim: 128
+  feat3d_dim: 1024
+
+train:
+  epochs: 50
+  lr: 0.001
+  accum_steps: 2
+  amp: true
+  save_dir: "checkpoints"
+  log_interval: 20
+
+loss:
+  type: "cross_entropy_smooth"
+  smoothing: 0.1
+  weight_3d_loss: 1.0
+  weight_view_loss: 0.5
+
+seed: 42
+device: "cuda"
